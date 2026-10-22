@@ -2,7 +2,7 @@
 
 Model: Lenovo Yoga Pro 16 Aura Edition, 16IAH10 (DMI product `83L0`)
 GPU: Intel Arrow Lake-P (Arc Pro 130T/140T, integrated) + NVIDIA GeForce RTX 5060 Max-Q (discrete, hybrid graphics)
-OS: Ubuntu 26.04 LTS, kernel `7.0.0-29-generic`
+OS: Ubuntu 26.04 LTS, kernel `7.3.0-9-generic`
 
 This repo collects what works/doesn't work and the fixes applied to run Ubuntu well on this laptop.
 
@@ -18,12 +18,14 @@ This repo collects what works/doesn't work and the fixes applied to run Ubuntu w
 | Webcam (Bison Electronics, RGB) | ✅ Working | `/dev/video0`/`video1` |
 | IR camera (Windows Hello-style) | ✅ Working | No pre-built Howdy package for Ubuntu 26.04 (`resolute`) yet — built from source and working, see fix #8. `/dev/video2`/`video3` |
 | Intel Arrow Lake-P iGPU | ✅ Working | Runs on `xe` driver (fix #1) — not required, but smoother and `i915` is being phased out |
-| NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance, see fix #1b |
+| NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance — running **615-open (615.71.09)**, see fix #1b |
 | Hybrid graphics switching | ✅ Working | — |
 | GPU performance (overall) | 🟡 Conditional | ⚠️ Requires the `performance` power profile — `balanced`/`power-saver` caps GPU usage, see fix #2 |
-| Suspend/resume (s2idle) | ✅ Working | NVIDIA suspend/resume/hibernate systemd units present and hooked in; not yet stress-tested — see TODO |
+| Touchscreen / pen (Goodix `27C6:012D`, Intel THC) | 🟡 Conditional | ⚠️ The `intel_quickspi` driver aborts system suspend with `-110` and can leave the touchscreen dead until the PCI device is unbound/rebound — sleep hook in fix #14 |
+| Suspend/resume (s2idle) | 🟡 Workaround | ⚠️ Was silently failing: `intel_quickspi` times out in `quickspi_suspend()` (`-110`), so logind retried every ~30s and never slept — THC unbound/rebound around sleep by the hook in fix #14. NVIDIA suspend/resume/hibernate units present; not yet stress-tested — see TODO |
 | Occasional GPU hangs/freezes | 🟡 Rare, unresolved upstream | Tracked as [i915 kernel#14469](https://gitlab.freedesktop.org/drm/i915/kernel/-/issues/14469) — see fix #6. Uncertain whether it fully applies to Arrow Lake vs. the Meteor Lake hardware in that thread |
 | Firefox (Snap build) | ❌ Broken | No Intel Arc hardware acceleration — replace with `.deb` build, see fix #7 |
+| Flutter SDK | ✅ Working | Flutter 3.47.6 stable in ~/dev/flutter, see fix #9 |
 | Wi-Fi / Bluetooth | ✅ Working | — |
 | Battery / power management | ✅ Working | — |
 
@@ -47,9 +49,9 @@ lsmod | grep -E '^xe |^i915'
 cat /proc/cmdline
 ```
 
-### 1b. NVIDIA driver: use at least version 610 (open kernel modules)
+### 1b. NVIDIA driver: use at least version 610 (open kernel modules) — 615-open in use
 
-Strongly recommended: install NVIDIA driver **610-open or newer** (`nvidia-driver-610-open`). Older driver versions have noticeably worse gaming performance on this GPU (RTX 5060 Max-Q, Blackwell architecture) — the open-kernel-module variant is now the recommended/default one for this GPU generation, not the legacy proprietary modules.
+Strongly recommended: install NVIDIA driver **610-open or newer** (currently running `nvidia-driver-615-open`, 615.71.09, CUDA 13.4). Older driver versions have noticeably worse gaming performance on this GPU (RTX 5060 Max-Q, Blackwell architecture) — the open-kernel-module variant is now the recommended/default one for this GPU generation, not the legacy proprietary modules.
 
 Check current version:
 ```
@@ -57,7 +59,18 @@ nvidia-smi --query-gpu=driver_version,name --format=csv
 ```
 Install/upgrade:
 ```
-sudo apt install nvidia-driver-610-open
+sudo apt install nvidia-driver-615-open
+```
+
+The kernel module is **not compiled locally**: Ubuntu ships it prebuilt and signed (Secure Boot compatible) in `linux-modules-nvidia-615-open-<kernel>`, so there is no DKMS build step and `dkms` doesn't even need to be installed. Verify after a reboot with `nvidia-smi` (KMD and UMD versions should match) and `modinfo nvidia | head -1` (should point at `/lib/modules/<kernel>/kernel/nvidia-615-open/nvidia.ko`).
+
+To make GNOME render on the Intel iGPU while keeping the NVIDIA GPU available (offload with `prime-run <cmd>`):
+```
+sudo prime-select on-demand
+```
+If GNOME still picks the NVIDIA GPU as primary, force the Intel one with a udev rule (replace `card0` with the Intel `card` from `/sys/class/drm/card?`):
+```
+echo 'ENV{DEVNAME}=="/dev/dri/card0", TAG+="mutter-device-preferred-primary"' | sudo tee /etc/udev/rules.d/61-mutter-primary-gpu.rules
 ```
 
 ### 2. Performance mode required to use the full GPU
@@ -97,10 +110,13 @@ Known bug: after resuming from sleep, GNOME picks the wrong backlight device for
 
 Files in this repo:
 - `scripts/toggle-vrr.sh` — CLI: `toggle-vrr.sh on|off|kick`. Uses only `gdbus` + `perl` (no extra dependencies) to talk to `org.gnome.Mutter.DisplayConfig` over D-Bus. `kick` reads the current state, flips it, then restores it — forcing the modeset. It rebuilds the full monitor configuration from Mutter's current state every time, so any other connected monitor (e.g. an external display while docked) is preserved unchanged on its current mode — only the built-in panel's (`eDP-*`) mode gets the `+vrr` suffix added/removed. Safe to run docked or undocked.
-- `scripts/vrr-sleep-hook.sh` — `systemd-sleep` hook, to be installed as `/lib/systemd/system-sleep/vrr-hook.sh` (root:root, 0755). On resume (`post`), waits 2s and calls `toggle-vrr.sh kick` as user `simone`.
+- `scripts/vrr-sleep-hook.sh` — `systemd-sleep` hook, to be installed as `/lib/systemd/system-sleep/vrr-hook.sh` (root:root, 0755). On resume (`post`), waits 2s and calls `~/bin/toggle-vrr.sh kick` as user `simone`.
 
-Install:
+Install (note: the hook hardcodes `/home/simone/bin/toggle-vrr.sh`, so the CLI **must** live in `~/bin` — if it is missing the hook exits 1 and `systemd-suspend.service` is reported as failed):
 ```
+mkdir -p ~/bin
+cp scripts/toggle-vrr.sh ~/bin/toggle-vrr.sh
+chmod 0755 ~/bin/toggle-vrr.sh
 sudo cp scripts/vrr-sleep-hook.sh /lib/systemd/system-sleep/vrr-hook.sh
 sudo chown root:root /lib/systemd/system-sleep/vrr-hook.sh
 sudo chmod 0755 /lib/systemd/system-sleep/vrr-hook.sh
@@ -154,7 +170,26 @@ sudo add-apt-repository ppa:mozillateam/ppa
 sudo apt update
 sudo apt install firefox
 ```
-(Ubuntu ships a pin that keeps preferring the Snap even after adding the PPA — you may need an `/etc/apt/preferences.d/mozilla-firefox` pin forcing the PPA/`.deb` package to be picked over the Snap; check `apt policy firefox` after installing to confirm the `.deb` version wins.)
+**Gotcha 1 — apt pin required.** On Ubuntu 26.10 the archive's `firefox` is a transitional package (`1:1snap1-...`) that just installs the Snap. Its `1:` epoch makes it "newer" than the PPA's real `.deb` (`157.0+build1-...~mt1`), so after removing the Snap `apt install firefox` says "already the newest version" and does nothing. Pin the PPA:
+```
+sudo tee /etc/apt/preferences.d/mozilla-firefox <<'EOF'
+Package: *
+Pin: release o=LP-PPA-mozillateam
+Pin-Priority: 1001
+EOF
+sudo apt install firefox --allow-downgrades
+apt-cache policy firefox | head -3   # confirm the ~mt1 version from ppa.launchpadcontent.net wins
+```
+
+**Gotcha 2 — duplicate AppArmor profile.** The PPA `.deb` ships an old confining profile `/etc/apparmor.d/usr.bin.firefox`, which has the same name (`firefox`) as Ubuntu's permissive `/etc/apparmor.d/firefox` and doesn't allow `userns`. With `kernel.apparmor_restrict_unprivileged_userns = 1` Firefox then fails with `Sandbox: CanCreateUserNamespace() unshare(CLONE_NEWPID): EPERM`, D-Bus `AccessDenied` errors, and a crash (GTK can't spawn `bwrap` for icon loading). Disable the old profile and reload the permissive one:
+```
+sudo ln -sf /etc/apparmor.d/usr.bin.firefox /etc/apparmor.d/disable/usr.bin.firefox
+sudo apparmor_parser -R /etc/apparmor.d/usr.bin.firefox
+sudo apparmor_parser -r /etc/apparmor.d/firefox
+```
+(Status: workaround applied; end-to-end confirmation that Firefox launches cleanly afterwards is still pending.)
+
+Note: removing the Snap deletes `~/snap/firefox`; only a `snap saved` snapshot remains (in `/var/lib/snapd/snapshots/`, root-only), so export/sync the profile *before* removing the Snap.
 
 ### 8. Howdy (IR face login) — built from source, working end-to-end
 
@@ -243,6 +278,146 @@ sudo -k
 sudo whoami
 ```
 Should trigger the IR camera before falling back to password if face auth fails.
+
+### 9. Flutter SDK (installed in ~/dev/flutter)
+
+Installed from the stable channel with a shallow clone and added to `PATH`:
+
+```bash
+git clone --depth 1 -b stable https://github.com/flutter/flutter.git ~/dev/flutter
+echo 'export PATH="$HOME/dev/flutter/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+```
+
+The first `flutter doctor` run reported Flutter 3.47.6 / Dart 3.13.5 and missing: Linux desktop toolchain, Chrome, Android SDK.
+
+Linux desktop dependencies:
+
+```bash
+sudo apt install clang cmake ninja-build libgtk-3-dev mesa-utils
+```
+
+Web target: needs Chrome/Chromium, or set `CHROME_EXECUTABLE` to another browser binary.
+
+Android (optional): install Android Studio or the cmdline-tools, then:
+
+```bash
+flutter config --android-sdk <path>
+flutter doctor --android-licenses
+```
+
+Verify with `flutter doctor`.
+
+### 10. OLED display: recommended GNOME extensions
+
+On an OLED panel, static UI elements (the GNOME top bar in particular) are the main burn-in risk, and it's also where the panel looks best with transparency/blur. Two extensions help; install them from Extension Manager (`sudo apt install gnome-shell-extension-manager`) or [extensions.gnome.org](https://extensions.gnome.org):
+
+- **Hide Top Bar** — auto-hides the top bar (intellihide) so the same pixels aren't lit all day. Useful on OLED to avoid burn-in from the static bar/clock/indicators.
+- **Blur My Shell** — adds blur to the top bar, overview, dash and panels. Pairs well with Hide Top Bar for a cleaner look.
+
+Enable them after installing:
+```
+gnome-extensions enable hidetopbar@mathieu.bidon.ca
+gnome-extensions enable blur-my-shell@aunetx
+gnome-extensions list --enabled
+```
+(You may need to log out and back in the first time for GNOME to pick up newly installed extensions.)
+
+### 11. Wi-Fi: disable power saving
+
+Wi-Fi power saving is **on** by default (`iw dev wlp0s20f3 get power_save` → `Power save: on`) and hurts throughput/latency. Turn it off temporarily to test (lost on reboot):
+```
+sudo iw dev wlp0s20f3 set power_save off
+iw dev wlp0s20f3 get power_save    # Power save: off
+```
+Make it permanent via NetworkManager (`2` = disabled, `3` = enabled):
+```
+sudo tee /etc/NetworkManager/conf.d/wifi-powersave.conf <<'EOF'
+[connection]
+wifi.powersave = 2
+EOF
+sudo systemctl restart NetworkManager
+```
+Slightly higher battery use. Other things worth checking: connect on 5/6 GHz (`iw dev wlp0s20f3 link`), set the regulatory domain (`sudo iw reg set IT`), keep `linux-firmware` updated.
+
+### 12. NTSYNC (Wine/Proton gaming sync) — remember to enable
+
+The kernel ships the `ntsync` module (`/lib/modules/<kernel>/kernel/drivers/misc/ntsync.ko.zst`) but it is **not loaded by default**, so `/dev/ntsync` doesn't exist. Wine/Proton builds that support NTSYNC (recent Wine, Proton-GE/CachyOS) use it for much faster Windows sync primitives than esync/fsync, and fall back otherwise.
+
+Load it now and on every boot:
+```
+sudo modprobe ntsync
+echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf
+```
+Verify:
+```
+ls -l /dev/ntsync      # must exist and be accessible to your user
+lsmod | grep ntsync
+```
+If the device isn't accessible to your user, check the permissions on `/dev/ntsync` (a udev rule with `TAG+="uaccess"` fixes it). In games, confirm your Wine/Proton build actually picks it up (e.g. Proton-GE logs `ntsync`).
+
+### 13. Brightness shortcuts (Super + - / Super + +)
+
+Custom GNOME shortcuts to quickly set the `intel_backlight` brightness: **Super+minus** → 0 (backlight fully off, OLED goes black) and **Super++** → 25%. `sudo` can't prompt from a shortcut, so `brightnessctl` must work **without sudo**. The `brightnessctl` package already ships `/usr/lib/udev/rules.d/90-brightnessctl.rules`, which makes `/sys/class/backlight/*/brightness` group-writable for `video` at boot (`-rw-rw-r-- root video`). The only missing piece is adding your user to the `video` group:
+```
+sudo usermod -aG video $USER    # then log out and back in
+```
+Group changes only apply to new sessions: GNOME shortcuts need a full logout/login, while in a terminal `newgrp video` works immediately. Verify:
+```
+id -nG | grep -w video
+brightnessctl -d intel_backlight s 25%    # must work without sudo
+```
+Create the shortcuts:
+```
+base=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings
+k=org.gnome.settings-daemon.plugins.media-keys.custom-keybinding
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$base/bright0/', '$base/bright25/']"
+gsettings set $k:$base/bright0/ name 'Brightness 0'
+gsettings set $k:$base/bright0/ command 'brightnessctl -d intel_backlight s 0'
+gsettings set $k:$base/bright0/ binding '<Super>minus'
+gsettings set $k:$base/bright25/ name 'Brightness 25%'
+gsettings set $k:$base/bright25/ command 'brightnessctl -d intel_backlight s 25%'
+gsettings set $k:$base/bright25/ binding '<Super>plus'
+```
+`intel_backlight` max is 992, so 25% ≈ 248. See also fix #5 (backlight device selection after resume).
+
+### 14. Lid close does not suspend (`intel_quickspi` / Intel THC) — workaround
+
+Symptom: with `HandleLidSwitch=suspend` (default) and GNOME's `lid-close-battery-action` = `suspend`, closing the lid does nothing — the machine stays on with the screen off, and `journalctl -u systemd-logind` shows `Lid closed.` followed by `Suspending...` every ~30 seconds (`Operation 'suspend' finished` a few seconds later). Hundreds of attempts in one boot, battery drained.
+
+Cause: the Intel Touch Host Controller driver (`intel_quickspi`, PCI `0000:00:10.0`, touchscreen/pen Goodix `27C6:012D`) fails its suspend callback, so the kernel aborts the whole transition:
+
+```
+intel_quickspi 0000:00:10.0: timeout for waiting TxDMA completion
+intel_quickspi 0000:00:10.0: Write SET_POWER command failed, ret = -110
+PM: pci_pm_suspend(): quickspi_suspend [intel_quickspi] returns -110
+PM: Some devices failed to suspend, or early wake event detected
+systemd-sleep: Failed to put system to sleep. System resumed again: Connection timed out
+```
+
+This is **not** a logind/GNOME misconfiguration. Only `s2idle` is available on this platform (`/sys/power/mem_sleep` = `[s2idle]`, no `deep`), so falling back to S3 is not an option.
+
+The same failure also leaves the controller wedged after a few cycles: the touchscreen stays enumerated (`ID_INPUT_TOUCHSCREEN=1`, `/dev/input/event6`) but delivers no events. Recover without rebooting:
+```
+sudo sh -c 'echo 0000:00:10.0 > /sys/bus/pci/drivers/intel_quickspi/unbind
+             sleep 1
+             echo 0000:00:10.0 > /sys/bus/pci/drivers/intel_quickspi/bind'
+```
+
+Workaround: `scripts/quickspi-thc-sleep-hook.sh` unbinds the THC PCI device in the `pre` phase and rebinds it in `post`, so suspend succeeds and the touchscreen/pen are re-probed on resume. The touchpad (`SYNA2BA6:00`, I2C) is unaffected.
+
+Install:
+```
+sudo install -o root -g root -m 0755 scripts/quickspi-thc-sleep-hook.sh \
+    /usr/lib/systemd/system-sleep/quickspi-thc.sh
+```
+Verify a cycle (screen goes off and comes back, then `journalctl -t quickspi-thc-sleep` shows the unbind/rebind, and `systemctl status systemd-suspend.service` is successful):
+```
+systemctl suspend
+```
+Remove the workaround once the kernel/firmware fixes the driver:
+```
+sudo rm /usr/lib/systemd/system-sleep/quickspi-thc.sh
+```
 
 ## TODO / to investigate
 

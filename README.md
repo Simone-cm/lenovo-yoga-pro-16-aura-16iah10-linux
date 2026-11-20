@@ -20,6 +20,7 @@ This repo collects what works/doesn't work and the fixes applied to run Ubuntu w
 | Intel Arrow Lake-P iGPU | ✅ Working | Runs on `xe` driver (fix #1) — not required, but smoother and `i915` is being phased out |
 | NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance — running **615-open (615.71.09)**, see fix #1b |
 | Hybrid graphics switching | ✅ Working | — |
+| dGPU runtime power-off (RTD3) | 🟡 Workaround | ⚠️ Broken on kernel 7.3 with the 615 driver (`Runtime D3 status: Not supported`, ~4–8 W wasted at idle) — fixed by a one-file driver patch built via DKMS, see fix #15. HDMI works (no udev ignore rule needed) |
 | GPU performance (overall) | 🟡 Conditional | ⚠️ Requires the `performance` power profile — `balanced`/`power-saver` caps GPU usage, see fix #2 |
 | Touchscreen / pen (Goodix `27C6:012D`, Intel THC) | 🟡 Conditional | ⚠️ The `intel_quickspi` driver aborts system suspend with `-110` and can leave the touchscreen dead until the PCI device is unbound/rebound — sleep hook in fix #14 |
 | Suspend/resume (s2idle) | 🟡 Workaround | ⚠️ Was silently failing: `intel_quickspi` times out in `quickspi_suspend()` (`-110`), so logind retried every ~30s and never slept — THC unbound/rebound around sleep by the hook in fix #14. NVIDIA suspend/resume/hibernate units present; not yet stress-tested — see TODO |
@@ -62,7 +63,7 @@ Install/upgrade:
 sudo apt install nvidia-driver-615-open
 ```
 
-The kernel module is **not compiled locally**: Ubuntu ships it prebuilt and signed (Secure Boot compatible) in `linux-modules-nvidia-615-open-<kernel>`, so there is no DKMS build step and `dkms` doesn't even need to be installed. Verify after a reboot with `nvidia-smi` (KMD and UMD versions should match) and `modinfo nvidia | head -1` (should point at `/lib/modules/<kernel>/kernel/nvidia-615-open/nvidia.ko`).
+By default the kernel module is **not compiled locally**: Ubuntu ships it prebuilt and signed (Secure Boot compatible) in `linux-modules-nvidia-615-open-<kernel>`, so there is no DKMS build step. **Exception:** on kernel 7.3 the prebuilt module can't power the dGPU off — the RTD3 fix in #15 switches to a patched DKMS build (module then lives in `/lib/modules/<kernel>/updates/dkms/`). Verify after a reboot with `nvidia-smi` (KMD and UMD versions should match) and `modinfo nvidia | head -1` (should point at `/lib/modules/<kernel>/kernel/nvidia-615-open/nvidia.ko`).
 
 To make GNOME render on the Intel iGPU while keeping the NVIDIA GPU available (offload with `prime-run <cmd>`):
 ```
@@ -418,6 +419,45 @@ Remove the workaround once the kernel/firmware fixes the driver:
 ```
 sudo rm /usr/lib/systemd/system-sleep/quickspi-thc.sh
 ```
+
+### 15. NVIDIA dGPU never powers off at idle (RTD3 broken on kernel 7.3) — driver patch via DKMS
+
+**Symptom:** with nothing using the NVIDIA GPU, it stays powered (`P8`, ~4 W on its own, 4–8 W more for the whole system once PCIe/package C-states are counted):
+```
+grep "Runtime D3" /proc/driver/nvidia/gpus/*/power           # "Not supported"
+cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # "active"
+```
+even though `NVreg_DynamicPowerManagement=2` is set and `/run/nvidia_runtimepm_supported` exists.
+
+**Cause:** since 615 the driver probes the GPU from a kernel thread (`nv-probe`). On kernel 7.3 kernel threads have an empty root (`nullfs`, "fs: let idle threads share init_fs"), so `filp_open("/sys/bus/pci/devices/<id>/config")` in `nv_get_pci_sysfs_config()` fails with `-ENOENT` and the driver decides runtime PM is unavailable. This is a deliberate kernel change, not a kernel bug: **Ubuntu kernel 7.3.0-11 (= upstream 7.3.1) does not fix it**, and as of 2026-11-20 Ubuntu has no driver newer than 615.71.09.
+- Reports: [CachyOS forum thread](https://discuss.cachyos.org/t/nvidia-open-615-78-08-dgpu-runtime-d3-not-supported-on-linux-cachyos-7-3-0-4-works-on-lts-6-18-55-2/38181), [linux-cachyos PR #1096](https://github.com/CachyOS/linux-cachyos/pull/1096)
+- Patch: [0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch](https://raw.githubusercontent.com/CachyOS/kernel-patches/master/7.3/misc/nvidia/0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch) — wraps the `filp_open()` in `scoped_with_init_fs()` on 7.3+. Copy with paths adapted to the DKMS tree: `scripts/nvidia-rtd3-kernel-7.3.patch`.
+
+**Fix:** apply the patch to `/usr/src/nvidia-615.71.09` and build via `nvidia-dkms-615-open`:
+```
+sudo apt install dkms
+sudo scripts/apply-nvidia-rtd3.sh          # undo: sudo scripts/apply-nvidia-rtd3.sh --undo
+```
+The script patches the source, dry-runs Ubuntu's own DKMS patches on a copy first (stops before `apt` if they wouldn't apply), installs `nvidia-dkms-615-open`, checks `dkms status`, and imports the MOK key for Secure Boot (enroll it in the blue MokManager screen on the next boot).
+
+Pitfalls learned the hard way:
+- **Do not also patch the `dmem_cgroup_register_region()` build error by hand.** The plain source in `/usr/src` (from `nvidia-kernel-source-615-open`) doesn't build on 7.3, but `nvidia-dkms-615-open` ships `patches/buildfix_kernel_7.3.patch` and applies it itself (listed in its `dkms.conf`). Patching it twice makes the DKMS build fail and leaves dpkg half-configured.
+- Patch the source **before** installing `nvidia-dkms-615-open`: its postinst builds immediately.
+- Updates of `nvidia-kernel-source-615-open` overwrite `/usr/src` → rerun the script. Kernel updates rebuild from the already-patched source.
+
+**Verify** after reboot:
+```
+modinfo -n nvidia                                            # .../updates/dkms/nvidia.ko.zst
+grep "Runtime D3" /proc/driver/nvidia/gpus/*/power           # Enabled (fine-grained)
+cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # suspended (~25 s after last use)
+```
+**Don't measure with `nvidia-smi`, nvtop or Mission Center** — they open `/dev/nvidia0` through NVML and wake the GPU (it then shows P4/~4–10 W). Mission Center in particular keeps it awake permanently while open. Read `runtime_status` and the battery draw instead:
+```
+awk '{print $1/1e6" W"}' /sys/class/power_supply/BAT*/power_now   # slow average, wait ~1 min
+```
+`nvidia-powerd` (Dynamic Boost) can stay enabled: with RTD3 working the GPU suspends with it running.
+
+**GNOME holding the dGPU: the udev `mutter-device-ignore` rule is no longer needed.** Before this fix, gnome-shell kept the NVIDIA open ([mutter#2969](https://gitlab.gnome.org/GNOME/mutter/-/work_items/2969)) and `scripts/fix-nvidia-idle.sh` tagged the card `mutter-device-ignore` so GNOME would leave it alone — at the cost of the **HDMI port (wired to the NVIDIA) not working** under GNOME, and a black screen if the MUX is set to dGPU-only. Tested 2026-11-20 with the rule removed (`sudo scripts/fix-nvidia-idle.sh --undo` + reboot): gnome-shell does hold `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-modeset` and the NVIDIA render node open, yet with RTD3 working the dGPU stays `suspended` (0 ms active over a 30 s sample, no external display). So keep the rule off and HDMI works again. Still to check: per an [NVIDIA forum report](https://forums.developer.nvidia.com/t/wayland-on-hybrid-laptop-gpu-will-not-suspend-after-unplugging-hdmi/346106) (GNOME 48) the dGPU can stay `active` after an HDMI monitor is unplugged, until reboot.
 
 ## TODO / to investigate
 

@@ -11,7 +11,7 @@ This repo collects what works/doesn't work and the fixes applied to run Ubuntu w
 | Component | Status | Notes |
 |---|---|---|
 | Internal display (panel) | ✅ Working | — |
-| VRR (panel, Variable Refresh Rate) | ✅ Working | ⚠️ Known GNOME/Mutter bug: after resume from sleep, setting brightness stops working at all (not just the hotkeys — the Settings/Quick Settings slider is affected too) because GNOME selects the wrong backlight device — workaround in fix #5 |
+| VRR (panel, Variable Refresh Rate) | 🟡 Works, not recommended | ⚠️ Causes performance issues — keep it off, see fix #16. ⚠️ Known GNOME/Mutter bug: after resume from sleep, setting brightness stops working at all (not just the hotkeys — the Settings/Quick Settings slider is affected too) because GNOME selects the wrong backlight device — workaround in fix #5 |
 | Touchpad (Synaptics `SYNA2BA6:00`) | ✅ Working | ⚠️ Middle-click needs the `gsettings` fix in #3, otherwise misbehaves |
 | Keyboard | ✅ Working | — |
 | Trackpad scroll speed (Wayland) | ✅ Working | Needs the **Wayland Scroll Factor** app, see fix #4 — no native GNOME control |
@@ -323,6 +323,18 @@ gnome-extensions list --enabled
 ```
 (You may need to log out and back in the first time for GNOME to pick up newly installed extensions.)
 
+**Recommended settings** — keep the top bar visible on the empty desktop, hide it over windows, and stop the Ubuntu Dock from flickering. With `ALL_WINDOWS` the dock re-evaluates every time the top bar hides or shows and moves the windows, so the dock and the bar keep triggering each other in a loop. Making the dock follow only the focused window breaks that loop:
+```
+S=~/.local/share/gnome-shell/extensions/hidetopbar@mathieu.bidon.ca/schemas
+gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar enable-intellihide true    # visible on desktop, hidden over windows
+gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar enable-active-window true  # only the focused window hides it
+gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar mouse-sensitive true       # push the mouse to the top edge to reveal it
+gsettings set org.gnome.shell.extensions.dash-to-dock intellihide-mode 'FOCUS_APPLICATION_WINDOWS'  # fixes dock show/hide flicker
+```
+- Don't turn `enable-intellihide` off: the bar then stays hidden on the empty desktop too.
+- If the dock still flickers, set `gsettings set org.gnome.shell.extensions.dash-to-dock intellihide false`. The dock then appears only when the mouse reaches the bottom edge.
+- If the bar is too easy or too hard to reveal, change `pressure-threshold` (default 100, lower = easier).
+
 ### 11. Wi-Fi: disable power saving
 
 Wi-Fi power saving is **on** by default (`iw dev wlp0s20f3 get power_save` → `Power save: on`) and hurts throughput/latency. Turn it off temporarily to test (lost on reboot):
@@ -458,6 +470,10 @@ awk '{print $1/1e6" W"}' /sys/class/power_supply/BAT*/power_now   # slow average
 `nvidia-powerd` (Dynamic Boost) can stay enabled: with RTD3 working the GPU suspends with it running.
 
 **GNOME holding the dGPU: the udev `mutter-device-ignore` rule is no longer needed.** Before this fix, gnome-shell kept the NVIDIA open ([mutter#2969](https://gitlab.gnome.org/GNOME/mutter/-/work_items/2969)) and `scripts/fix-nvidia-idle.sh` tagged the card `mutter-device-ignore` so GNOME would leave it alone — at the cost of the **HDMI port (wired to the NVIDIA) not working** under GNOME, and a black screen if the MUX is set to dGPU-only. Tested 2026-11-20 with the rule removed (`sudo scripts/fix-nvidia-idle.sh --undo` + reboot): gnome-shell does hold `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-modeset` and the NVIDIA render node open, yet with RTD3 working the dGPU stays `suspended` (0 ms active over a 30 s sample, no external display). So keep the rule off and HDMI works again. Still to check: per an [NVIDIA forum report](https://forums.developer.nvidia.com/t/wayland-on-hybrid-laptop-gpu-will-not-suspend-after-unplugging-hdmi/346106) (GNOME 48) the dGPU can stay `active` after an HDMI monitor is unplugged, until reboot.
+
+### 16. VRR and fullscreen unredirect cause performance issues — keep them off
+
+On this laptop, both **VRR** and Mutter's **unredirect of fullscreen windows** caused performance issues. Keep VRR off in Settings → Displays. If you still need the post-resume brightness workaround (fix #5), use `toggle-vrr.sh kick`, which restores the original state after the modeset. Also keep fullscreen unredirect disabled.
 
 ## TODO / to investigate
 

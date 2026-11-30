@@ -328,12 +328,12 @@ gnome-extensions list --enabled
 S=~/.local/share/gnome-shell/extensions/hidetopbar@mathieu.bidon.ca/schemas
 gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar enable-intellihide true    # visible on desktop, hidden over windows
 gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar enable-active-window true  # only the focused window hides it
-gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar mouse-sensitive true       # push the mouse to the top edge to reveal it
+gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar mouse-sensitive false      # no top-edge reveal: its pressure barrier makes the pointer stick at the top
 gsettings set org.gnome.shell.extensions.dash-to-dock intellihide-mode 'FOCUS_APPLICATION_WINDOWS'  # fixes dock show/hide flicker
 ```
 - Don't turn `enable-intellihide` off: the bar then stays hidden on the empty desktop too.
 - If the dock still flickers, set `gsettings set org.gnome.shell.extensions.dash-to-dock intellihide false`. The dock then appears only when the mouse reaches the bottom edge.
-- If the bar is too easy or too hard to reveal, change `pressure-threshold` (default 100, lower = easier).
+- With `mouse-sensitive true`, the bar reveals on a top-edge push, but its pressure barrier holds the pointer there for a moment. Lowering `pressure-threshold` (default 100) and `pressure-timeout` (default 1000 ms) reduces that. With it off, open the bar with the Activities overview (Super).
 
 ### 11. Wi-Fi: disable power saving
 

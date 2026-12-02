@@ -2,7 +2,7 @@
 
 Model: Lenovo Yoga Pro 16 Aura Edition, 16IAH10 (DMI product `83L0`)
 GPU: Intel Arrow Lake-P (Arc Pro 130T/140T, integrated) + NVIDIA GeForce RTX 5060 Max-Q (discrete, hybrid graphics)
-OS: Ubuntu 26.04 LTS, kernel `7.3.0-9-generic`
+OS: Ubuntu 26.10 (Stonking), kernel `7.3.0-11-generic` (notes originally written on 26.04)
 
 This repo collects what works/doesn't work and the fixes applied to run Ubuntu well on this laptop.
 
@@ -18,9 +18,9 @@ This repo collects what works/doesn't work and the fixes applied to run Ubuntu w
 | Webcam (Bison Electronics, RGB) | ✅ Working | `/dev/video0`/`video1` |
 | IR camera (Windows Hello-style) | ✅ Working | No pre-built Howdy package for Ubuntu 26.04 (`resolute`) yet — built from source and working, see fix #8. `/dev/video2`/`video3` |
 | Intel Arrow Lake-P iGPU | ✅ Working | Runs on `xe` driver (fix #1) — not required, but smoother and `i915` is being phased out |
-| NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance — running **615-open (615.71.09)**, see fix #1b |
+| NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance — running **620-open (620.73.04)**, see fix #1b |
 | Hybrid graphics switching | ✅ Working | — |
-| dGPU runtime power-off (RTD3) | 🟡 Workaround | ⚠️ Broken on kernel 7.3 with the 615 driver (`Runtime D3 status: Not supported`, ~4–8 W wasted at idle) — fixed by a one-file driver patch built via DKMS, see fix #15. HDMI works (no udev ignore rule needed) |
+| dGPU runtime power-off (RTD3) | ✅ Working (patched DKMS) | ⚠️ Broken on kernel 7.3 with both 615 and 620 (`Runtime D3 status: Not supported`, ~4–8 W wasted at idle) — fixed by a one-file driver patch built via DKMS, see fix #15. HDMI works (no udev ignore rule needed) |
 | GPU performance (overall) | 🟡 Conditional | ⚠️ Requires the `performance` power profile — `balanced`/`power-saver` caps GPU usage, see fix #2 |
 | Touchscreen / pen (Goodix `27C6:012D`, Intel THC) | 🟡 Conditional | ⚠️ The `intel_quickspi` driver aborts system suspend with `-110` and can leave the touchscreen dead until the PCI device is unbound/rebound — sleep hook in fix #14 |
 | Suspend/resume (s2idle) | 🟡 Workaround | ⚠️ Was silently failing: `intel_quickspi` times out in `quickspi_suspend()` (`-110`), so logind retried every ~30s and never slept — THC unbound/rebound around sleep by the hook in fix #14. NVIDIA suspend/resume/hibernate units present; not yet stress-tested — see TODO |
@@ -50,9 +50,9 @@ lsmod | grep -E '^xe |^i915'
 cat /proc/cmdline
 ```
 
-### 1b. NVIDIA driver: use at least version 610 (open kernel modules) — 615-open in use
+### 1b. NVIDIA driver: use at least version 610 (open kernel modules) — 620-open in use
 
-Strongly recommended: install NVIDIA driver **610-open or newer** (currently running `nvidia-driver-615-open`, 615.71.09, CUDA 13.4). Older driver versions have noticeably worse gaming performance on this GPU (RTX 5060 Max-Q, Blackwell architecture) — the open-kernel-module variant is now the recommended/default one for this GPU generation, not the legacy proprietary modules.
+Strongly recommended: install NVIDIA driver **610-open or newer** (currently running `nvidia-driver-620-open`, 620.73.04). Older driver versions have noticeably worse gaming performance on this GPU (RTX 5060 Max-Q, Blackwell architecture) — the open-kernel-module variant is now the recommended/default one for this GPU generation, not the legacy proprietary modules. `nvidia-driver-615-open` is now a **transitional package** that pulls in 620.
 
 Check current version:
 ```
@@ -60,10 +60,12 @@ nvidia-smi --query-gpu=driver_version,name --format=csv
 ```
 Install/upgrade:
 ```
-sudo apt install nvidia-driver-615-open
+sudo apt install nvidia-driver-620-open
 ```
 
-By default the kernel module is **not compiled locally**: Ubuntu ships it prebuilt and signed (Secure Boot compatible) in `linux-modules-nvidia-615-open-<kernel>`, so there is no DKMS build step. **Exception:** on kernel 7.3 the prebuilt module can't power the dGPU off — the RTD3 fix in #15 switches to a patched DKMS build (module then lives in `/lib/modules/<kernel>/updates/dkms/`). Verify after a reboot with `nvidia-smi` (KMD and UMD versions should match) and `modinfo nvidia | head -1` (should point at `/lib/modules/<kernel>/kernel/nvidia-615-open/nvidia.ko`).
+By default the kernel module is **not compiled locally**: Ubuntu ships it prebuilt and signed (Secure Boot compatible) in `linux-modules-nvidia-620-open-<kernel>`, so there is no DKMS build step. **Exception:** on kernel 7.3 the prebuilt module can't power the dGPU off — the RTD3 fix in #15 switches to a patched DKMS build (module then lives in `/lib/modules/<kernel>/updates/dkms/`). Verify after a reboot with `nvidia-smi` (KMD and UMD versions should match) and `modinfo -n nvidia`:
+- prebuilt: `/lib/modules/<kernel>/kernel/nvidia-620-open/nvidia.ko`
+- patched DKMS build from #15: `/lib/modules/<kernel>/updates/dkms/nvidia.ko.zst`
 
 To make GNOME render on the Intel iGPU while keeping the NVIDIA GPU available (offload with `prime-run <cmd>`):
 ```
@@ -332,7 +334,8 @@ gsettings --schemadir $S set org.gnome.shell.extensions.hidetopbar mouse-sensiti
 gsettings set org.gnome.shell.extensions.dash-to-dock intellihide-mode 'FOCUS_APPLICATION_WINDOWS'  # fixes dock show/hide flicker
 ```
 - Don't turn `enable-intellihide` off: the bar then stays hidden on the empty desktop too.
-- If the dock still flickers, set `gsettings set org.gnome.shell.extensions.dash-to-dock intellihide false`. The dock then appears only when the mouse reaches the bottom edge.
+- If the dock "flickers" only when you reveal it over a maximized window (it appears for a frame and disappears; clicks still work), that is the direct-scanout bug, not intellihide — see fix #17.
+- If it keeps toggling show/hide on its own at the edge, set `gsettings set org.gnome.shell.extensions.dash-to-dock intellihide false`. The dock then appears only when the mouse reaches the bottom edge.
 - With `mouse-sensitive true`, the bar reveals on a top-edge push, but its pressure barrier holds the pointer there for a moment. Lowering `pressure-threshold` (default 100) and `pressure-timeout` (default 1000 ms) reduces that. With it off, open the bar with the Activities overview (Super).
 
 ### 11. Wi-Fi: disable power saving
@@ -441,21 +444,35 @@ cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # "active"
 ```
 even though `NVreg_DynamicPowerManagement=2` is set and `/run/nvidia_runtimepm_supported` exists.
 
-**Cause:** since 615 the driver probes the GPU from a kernel thread (`nv-probe`). On kernel 7.3 kernel threads have an empty root (`nullfs`, "fs: let idle threads share init_fs"), so `filp_open("/sys/bus/pci/devices/<id>/config")` in `nv_get_pci_sysfs_config()` fails with `-ENOENT` and the driver decides runtime PM is unavailable. This is a deliberate kernel change, not a kernel bug: **Ubuntu kernel 7.3.0-11 (= upstream 7.3.1) does not fix it**, and as of 2026-11-20 Ubuntu has no driver newer than 615.71.09.
+**Cause:** since 615 the driver probes the GPU from a kernel thread (`nv-probe`, `nv_pci_probe_deferred_worker()` in `nvidia/nv-pci.c`). On kernel 7.3 kernel threads have an empty root (`nullfs`, "fs: let idle threads share init_fs"), so `filp_open("/sys/bus/pci/devices/<id>/config")` in `nv_get_pci_sysfs_config()` fails with `-ENOENT`. The driver stores that handle in `nvl->sysfs_config_file`, and `nv_dynamic_power_available()` (`nvidia/nv.c`) simply returns `nvl->sysfs_config_file != NULL`, so runtime PM is reported as unsupported. This is a deliberate kernel change, not a kernel bug: **Ubuntu kernel 7.3.0-11 (= upstream 7.3.1) does not fix it, and neither does driver 620.73.04** — the 620 code path is unchanged (plain `filp_open()`, still called from the `nv-probe` kthread). Verified on 2026-12-02.
 - Reports: [CachyOS forum thread](https://discuss.cachyos.org/t/nvidia-open-615-78-08-dgpu-runtime-d3-not-supported-on-linux-cachyos-7-3-0-4-works-on-lts-6-18-55-2/38181), [linux-cachyos PR #1096](https://github.com/CachyOS/linux-cachyos/pull/1096)
-- Patch: [0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch](https://raw.githubusercontent.com/CachyOS/kernel-patches/master/7.3/misc/nvidia/0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch) — wraps the `filp_open()` in `scoped_with_init_fs()` on 7.3+. Copy with paths adapted to the DKMS tree: `scripts/nvidia-rtd3-kernel-7.3.patch`.
+- Patch: [0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch](https://raw.githubusercontent.com/CachyOS/kernel-patches/master/7.3/misc/nvidia/0004-Open-sysfs-config-from-the-userspace-root-on-7.3.patch) — wraps the `filp_open()` in `scoped_with_init_fs()` on 7.3+. Copy with paths adapted to the DKMS tree: `scripts/nvidia-rtd3-kernel-7.3-620.patch` (regenerated against 620.73.04; `scripts/nvidia-rtd3-kernel-7.3.patch` is the original 615 copy).
 
-**Fix:** apply the patch to `/usr/src/nvidia-615.71.09` and build via `nvidia-dkms-615-open`:
+**Fix:** patch the source tree and build via DKMS. The script handles both a fresh prebuilt install and the "already upgraded to 620" case:
 ```
 sudo apt install dkms
-sudo scripts/apply-nvidia-rtd3.sh          # undo: sudo scripts/apply-nvidia-rtd3.sh --undo
+sudo scripts/apply-nvidia-rtd3.sh          # apply / refresh
+sudo scripts/apply-nvidia-rtd3.sh --check  # status only, changes nothing
+sudo scripts/apply-nvidia-rtd3.sh --undo   # restore the prebuilt module
 ```
-The script patches the source, dry-runs Ubuntu's own DKMS patches on a copy first (stops before `apt` if they wouldn't apply), installs `nvidia-dkms-615-open`, checks `dkms status`, and imports the MOK key for Secure Boot (enroll it in the blue MokManager screen on the next boot).
+When run after an `apt upgrade` that already installed `nvidia-dkms-620-open`, it patches `/usr/src/nvidia-620.73.04`, force-rebuilds the module (`dkms remove --all` + `dkms install --force`) and verifies that `modinfo -n -k <kernel>` resolves to `updates/dkms/`. It dry-runs the package's own DKMS patches on a copy first (honouring `PATCH_MATCH`), and checks/imports the Secure Boot MOK key.
+
+Upgrading from 615 to 620:
+```
+sudo apt update
+sudo apt full-upgrade
+sudo reboot                                # optional: confirms 620 is still affected
+sudo scripts/apply-nvidia-rtd3.sh
+sudo reboot
+```
 
 Pitfalls learned the hard way:
-- **Do not also patch the `dmem_cgroup_register_region()` build error by hand.** The plain source in `/usr/src` (from `nvidia-kernel-source-615-open`) doesn't build on 7.3, but `nvidia-dkms-615-open` ships `patches/buildfix_kernel_7.3.patch` and applies it itself (listed in its `dkms.conf`). Patching it twice makes the DKMS build fail and leaves dpkg half-configured.
-- Patch the source **before** installing `nvidia-dkms-615-open`: its postinst builds immediately.
-- Updates of `nvidia-kernel-source-615-open` overwrite `/usr/src` → rerun the script. Kernel updates rebuild from the already-patched source.
+- **`apt upgrade` alone is not enough.** 615 is now a transitional package and `apt full-upgrade` installs 620, but with the **prebuilt unpatched module**: RTD3 goes back to "Not supported".
+- **Do not apply the old dmem patch.** The `dmem_cgroup_register_region()` build fix is only needed for the plain 615 source; 620 already handles both prototypes (`NV_DMEM_CGROUP_REGISTER_REGION_HAS_INIT_ARG`). Adding `~/nvidia-dmem-7.3.patch` to a 620 tree breaks the build.
+- **DKMS refuses to overwrite an identical module.** With the 620 prebuilt module for the same kernel installed, `dkms install` says `Module ... already installed at version 620.73.04, override by specifying --force` and leaves the prebuilt in place. The script always uses `dkms install --force`.
+- **`dkms status` can lie.** It may report "installed" even when the prebuilt module is still the one that will load (or show a transient state). Check `modinfo -n -k <kernel> nvidia` instead.
+- Patch the source **before** installing `nvidia-dkms-620-open` when coming from the prebuilt driver: its postinst builds immediately.
+- Updates of `nvidia-kernel-source-620-open` overwrite `/usr/src` → rerun the script. Kernel updates rebuild from the already-patched source.
 
 **Verify** after reboot:
 ```
@@ -463,6 +480,8 @@ modinfo -n nvidia                                            # .../updates/dkms/
 grep "Runtime D3" /proc/driver/nvidia/gpus/*/power           # Enabled (fine-grained)
 cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # suspended (~25 s after last use)
 ```
+**Result (2026-12-02, driver 620.73.04, kernel 7.3.0-11-generic):** `Runtime D3 status: Enabled (fine-grained)`, `runtime_status: suspended`, module loaded from `/lib/modules/7.3.0-11-generic/updates/dkms/nvidia.ko.zst` and signed with the enrolled `16IAH10 Secure Boot Module Signature key`.
+
 **Don't measure with `nvidia-smi`, nvtop or Mission Center** — they open `/dev/nvidia0` through NVML and wake the GPU (it then shows P4/~4–10 W). Mission Center in particular keeps it awake permanently while open. Read `runtime_status` and the battery draw instead:
 ```
 awk '{print $1/1e6" W"}' /sys/class/power_supply/BAT*/power_now   # slow average, wait ~1 min
@@ -471,9 +490,43 @@ awk '{print $1/1e6" W"}' /sys/class/power_supply/BAT*/power_now   # slow average
 
 **GNOME holding the dGPU: the udev `mutter-device-ignore` rule is no longer needed.** Before this fix, gnome-shell kept the NVIDIA open ([mutter#2969](https://gitlab.gnome.org/GNOME/mutter/-/work_items/2969)) and `scripts/fix-nvidia-idle.sh` tagged the card `mutter-device-ignore` so GNOME would leave it alone — at the cost of the **HDMI port (wired to the NVIDIA) not working** under GNOME, and a black screen if the MUX is set to dGPU-only. Tested 2026-11-20 with the rule removed (`sudo scripts/fix-nvidia-idle.sh --undo` + reboot): gnome-shell does hold `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-modeset` and the NVIDIA render node open, yet with RTD3 working the dGPU stays `suspended` (0 ms active over a 30 s sample, no external display). So keep the rule off and HDMI works again. Still to check: per an [NVIDIA forum report](https://forums.developer.nvidia.com/t/wayland-on-hybrid-laptop-gpu-will-not-suspend-after-unplugging-hdmi/346106) (GNOME 48) the dGPU can stay `active` after an HDMI monitor is unplugged, until reboot.
 
-### 16. VRR and fullscreen unredirect cause performance issues — keep them off
+### 16. VRR causes performance issues — keep it off
 
-On this laptop, both **VRR** and Mutter's **unredirect of fullscreen windows** caused performance issues. Keep VRR off in Settings → Displays. If you still need the post-resume brightness workaround (fix #5), use `toggle-vrr.sh kick`, which restores the original state after the modeset. Also keep fullscreen unredirect disabled.
+On this laptop, **VRR** caused performance issues. Keep it off in Settings → Displays. If you still need the post-resume brightness workaround (fix #5), use `toggle-vrr.sh kick`, which restores the original state after the modeset.
+
+**Mutter's unredirect (direct scanout) is a different thing: keep it enabled.** Disabling it globally — e.g. with the `unredirect@vaina.lt` extension, which is installed but should stay off — costs performance and power. If you disabled it to stop the top bar or the dock from vanishing over maximized windows, revert that: Hide Top Bar already inhibits unredirection only while the panel is visible, and fix #17 does the same for the Ubuntu Dock.
+
+### 17. Ubuntu Dock vanishes/flickers over maximized windows (Hide Top Bar + direct scanout)
+
+**Symptom:** with Hide Top Bar and the Ubuntu Dock on autohide, maximize a window, let the top bar hide, then move the pointer to the dock edge. The dock animation plays for a frame and the dock disappears or flickers rapidly. Clicks still reach the dock. Wayland only.
+
+**Cause:** Mutter **direct scanout** (unredirect). With the panel hidden, the maximized window covers the whole monitor and becomes a scanout candidate, so the compositor is bypassed and anything drawn on top (the dock) is overwritten. Ubuntu Dock 109 only inhibits unredirection for real fullscreen windows (`inhibitsUnredirection` in `docking.js`), not for maximized windows with the panel hidden. Hide Top Bar has its own inhibition for the panel, which is why only the dock glitches.
+
+**Fix:** make the dock inhibit unredirection while it is visible with autohide enabled:
+
+```diff
+         case State.SHOWN:
+-            return !!this._monitor?.inFullscreen;
++            return !!this._monitor?.inFullscreen || this.autohideEnabled;
+```
+
+`~/fix-ubuntu-dock-scanout.sh` applies it (idempotent, with backup/undo):
+
+```
+~/fix-ubuntu-dock-scanout.sh              # patch the packaged extension (sudo)
+~/fix-ubuntu-dock-scanout.sh --user       # no root: patched copy in ~/.local/share
+~/fix-ubuntu-dock-scanout.sh status       # what is patched / what will load
+~/fix-ubuntu-dock-scanout.sh check        # exit 0 if the fix is active
+~/fix-ubuntu-dock-scanout.sh undo         # revert
+```
+
+Run it as your normal user, **without `sudo`**: the script calls `sudo` itself and keeps its backup in your home (running the whole script with `sudo` would put the backup in `/root` and break `undo`).
+
+Log out and back in: extension JS is loaded only at session start. `--system` is the default; `gnome-shell-ubuntu-extensions` updates replace the patched file, so re-run `apply` if the glitch comes back. `--user` needs no root but shadows the packaged extension (Ubuntu updates to the dock are ignored) until `undo`.
+
+Why not just disable unredirect globally? That costs performance/power (see fix #16) and is unnecessary: this inhibits it only while the dock is on screen, exactly like Hide Top Bar does for the panel.
+
+Upstream: [ubuntu/dash-to-dock#2749](https://github.com/ubuntu/dash-to-dock/issues/2749), proposed fix in [#2753](https://github.com/ubuntu/dash-to-dock/pull/2753).
 
 ## TODO / to investigate
 

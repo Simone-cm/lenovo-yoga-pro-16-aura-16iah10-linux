@@ -510,19 +510,23 @@ On this laptop, **VRR** caused performance issues. Keep it off in Settings → D
 +            return !!this._monitor?.inFullscreen || this.autohideEnabled;
 ```
 
-`~/fix-ubuntu-dock-scanout.sh` applies it (idempotent, with backup/undo):
+`scripts/fix-ubuntu-dock-scanout.sh` applies it (idempotent, with backup/undo):
 
 ```
-~/fix-ubuntu-dock-scanout.sh              # patch the packaged extension (sudo)
-~/fix-ubuntu-dock-scanout.sh --user       # no root: patched copy in ~/.local/share
-~/fix-ubuntu-dock-scanout.sh status       # what is patched / what will load
-~/fix-ubuntu-dock-scanout.sh check        # exit 0 if the fix is active
-~/fix-ubuntu-dock-scanout.sh undo         # revert
+scripts/fix-ubuntu-dock-scanout.sh              # patch the packaged extension (sudo)
+scripts/fix-ubuntu-dock-scanout.sh --user       # no root: patched copy in ~/.local/share
+scripts/fix-ubuntu-dock-scanout.sh status       # what is patched / what will load
+scripts/fix-ubuntu-dock-scanout.sh check        # exit 0 if the fix is active
+scripts/fix-ubuntu-dock-scanout.sh undo         # revert
 ```
+
+It is not a source-tree patch: it edits the installed extension in place, so there is nothing to rebuild. The target is `/usr/share/gnome-shell/extensions/ubuntu-dock@ubuntu.com/docking.js`, `inhibitsUnredirection` getter (Ubuntu Dock 109). The script refuses to patch if the line is missing or no longer unique (upstream code change), keeps the original in `~/.local/state/ubuntu-dock-scanout/`, and verifies the result (JavaScript syntax check when `node` is available).
+
+**Status (2026-12-02):** applied and active on this machine — dock v109, Wayland, `autohide=true`, `intellihide=true`; GNOME loads the patched system copy. `gnome-shell-ubuntu-extensions` updates replace `docking.js`, so re-run `scripts/fix-ubuntu-dock-scanout.sh` after an extension update (the status will then report `NOT ACTIVE` until you do).
 
 Run it as your normal user, **without `sudo`**: the script calls `sudo` itself and keeps its backup in your home (running the whole script with `sudo` would put the backup in `/root` and break `undo`).
 
-Log out and back in: extension JS is loaded only at session start. `--system` is the default; `gnome-shell-ubuntu-extensions` updates replace the patched file, so re-run `apply` if the glitch comes back. `--user` needs no root but shadows the packaged extension (Ubuntu updates to the dock are ignored) until `undo`.
+Log out and back in: extension JS is loaded only at session start. `--system` is the default; `--user` needs no root but shadows the packaged extension (Ubuntu updates to the dock are ignored) until `undo`.
 
 Why not just disable unredirect globally? That costs performance/power (see fix #16) and is unnecessary: this inhibits it only while the dock is on screen, exactly like Hide Top Bar does for the panel.
 

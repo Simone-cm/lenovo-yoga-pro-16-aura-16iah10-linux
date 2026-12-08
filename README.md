@@ -20,6 +20,7 @@ This repo collects what works/doesn't work and the fixes applied to run Ubuntu w
 | Intel Arrow Lake-P iGPU | ✅ Working | Runs on `xe` driver (fix #1) — not required, but smoother and `i915` is being phased out |
 | NVIDIA RTX 5060 Max-Q (dGPU) | ✅ Working | ⚠️ Use driver **610-open or newer** for correct gaming performance — running **620-open (620.73.04)**, see fix #1b |
 | Hybrid graphics switching | ✅ Working | — |
+| Waydroid | ✅ Working (with fix) | ⚠️ On this hybrid Intel+NVIDIA machine it crash-loops whenever the `/dev/dri/renderD*` numbering flips between boots (Intel `xe` vs `nvidia-drm` registration race) — keep both frozen GPU references in sync with `scripts/fix-waydroid-gpu.sh`, see fix #18 |
 | dGPU runtime power-off (RTD3) | ✅ Working (patched DKMS) | ⚠️ Broken on kernel 7.3 with both 615 and Ubuntu's 620.73.04 (`Runtime D3 status: Not supported`, ~4–8 W wasted at idle) — fixed by a one-file driver patch built via DKMS, see fix #15 (upstream 620.85.02 fixes it too but is not packaged by Ubuntu yet, 2026-12-08). HDMI works (no udev ignore rule needed) |
 | GPU performance (overall) | 🟡 Conditional | ⚠️ Requires the `performance` power profile — `balanced`/`power-saver` caps GPU usage, see fix #2 |
 | Touchscreen / pen (Goodix `27C6:012D`, Intel THC) | 🟡 Conditional | ⚠️ The `intel_quickspi` driver aborts system suspend with `-110` and can leave the touchscreen dead until the PCI device is unbound/rebound — sleep hook in fix #14 |
@@ -537,6 +538,48 @@ Log out and back in: extension JS is loaded only at session start. `--system` is
 Why not just disable unredirect globally? That costs performance/power (see fix #16) and is unnecessary: this inhibits it only while the dock is on screen, exactly like Hide Top Bar does for the panel.
 
 Upstream: [ubuntu/dash-to-dock#2749](https://github.com/ubuntu/dash-to-dock/issues/2749), proposed fix in [#2753](https://github.com/ubuntu/dash-to-dock/pull/2753).
+
+### 18. Waydroid crash-loops on hybrid Intel+NVIDIA (`surfaceflinger`: "output buffer not gpu writeable")
+
+**Symptom:** Waydroid stopped working although nothing had been updated. `waydroid status` reports `Session: RUNNING` / `Container: RUNNING` but `IP address: UNKNOWN`, there is no DHCPDISCOVER for `waydroid0` in `journalctl -u waydroid-container`, and no Android GUI ever appears. In the journal, init restarts `surfaceflinger` every ~5 s (`Service 'surfaceflinger' ... received signal 6`), and `~/.local/share/waydroid/data/system/dropbox/` fills with `SYSTEM_TOMBSTONE@*.txt.gz` whose abort message is `'output buffer not gpu writeable'` (`RenderEngine::validateOutputBufferUsage` ← `Cache::primeShaderCache`), plus cascading `system_server_crash` (`DEAD_OBJECT`) entries. Android never finishes booting. To stop the loop while investigating: `waydroid session stop`.
+
+**Cause:** a boot-time race between the two DRM drivers for the numbers of `/dev/dri/renderD*`. Which driver registers first differs between boots, so the same name can be a different GPU:
+
+```
+for f in /sys/class/drm/renderD*/device/uevent; do echo "$f: $(grep ^DRIVER= $f) $(grep ^PCI_SLOT_NAME= $f)"; done
+ls -l /dev/dri/by-path/   # authoritative: pci-0000:00:02.0 = Intel, pci-0000:01:00.0 = NVIDIA on this machine
+```
+
+On 2026-12-04…07 `renderD129` happened to be the Intel iGPU (`xe`, PCI `00:02.0`) and Waydroid worked; on 2026-12-08 the order flipped — `renderD129` became the NVIDIA dGPU and `renderD128` the Intel iGPU — and it broke with no software change whatsoever.
+
+Waydroid (1.6.3, MAINLINE vendor here) makes this fragile because the GPU choice is **frozen at `waydroid init`/upgrade time** in *two* places, both generated from whichever non-NVIDIA node `tools/helpers/gpu.py:getDriNode()` happened to find at that moment (it already skips driver `nvidia` — correct at generation time, stale after a reboot):
+
+1. `gralloc.gbm.device=/dev/dri/renderDxxx` in `/var/lib/waydroid/waydroid_base.prop` (copied into `/var/lib/waydroid/waydroid.prop` at each session start);
+2. a single bind-mount in `/var/lib/waydroid/lxc/waydroid/config_nodes`: `lxc.mount.entry = /dev/dri/renderDxxx dev/dri/renderDxxx none bind,...` — inside the container, only that one host node exists.
+
+If either points at the NVIDIA node, GBM buffers are allocated on NVIDIA while EGL/Vulkan use Mesa/Intel (`ro.hardware.gralloc=gbm`, `ro.hardware.egl=mesa`, `ro.hardware.vulkan=intel`) — hence "output buffer not gpu writeable". Fixing only one of the two files is **not** enough: with only `waydroid_base.prop` corrected, Android still never sees the Intel node because `config_nodes` keeps mounting only the NVIDIA one (this exact half-fix was tried first on 2026-12-08 and failed identically). Second gotcha: in `config_nodes` the destination token has no leading slash (`dev/dri/renderDxxx`), so a `sed` for `/dev/dri/renderD[0-9]+` rewrites only the source and leaves a confusing/fragile src≠dst mismatch — rewrite the `renderD*` basename instead, keeping source and destination identical as upstream generates them.
+
+**Fix:** `scripts/fix-waydroid-gpu.sh` selects the first `/dev/dri/renderD*` whose kernel driver is not `nvidia` (mirroring upstream `gpu.py`) and rewrites **both** frozen locations to that node; `DRY_RUN=1` previews without writing. Run it once now, and install the companion unit so it re-runs at every boot (after `systemd-udev-settle`, when the nodes exist):
+
+```bash
+sudo install -m755 scripts/fix-waydroid-gpu.sh /usr/local/bin/waydroid-gpu-fix.sh
+sudo install -m644 scripts/waydroid-gpu-fix.service /etc/systemd/system/waydroid-gpu-fix.service
+sudo systemctl daemon-reload
+sudo /usr/local/bin/waydroid-gpu-fix.sh          # apply now: prints detected/selected/updated nodes
+sudo systemctl enable --now waydroid-gpu-fix.service
+```
+
+Verify: both files name the same node, that node is the Intel one, and Android actually boots (no new tombstones; don't `waydroid init`/wipe — user data in `~/.local/share/waydroid/data` is intact and unrelated):
+
+```bash
+grep -H renderD /var/lib/waydroid/waydroid_base.prop /var/lib/waydroid/lxc/waydroid/config_nodes
+waydroid session start   # then wait ~15-20 s
+waydroid status          # IP address must be 192.168.240.x, not UNKNOWN
+```
+
+Re-run the script manually once after any `waydroid init`/upgrade too, since those regenerate the frozen values.
+
+**Status (2026-12-08):** applied manually (script run from the home copy, both files corrected) and working — `waydroid status` reports `IP address: 192.168.240.112`, session/container `RUNNING`. The script and the boot-time unit live in `scripts/` in this repo; install the unit as above so the fix survives the next numbering flip on its own. Until the unit is installed, re-running the script after a boot where `waydroid status` shows `UNKNOWN` is the manual equivalent.
 
 ## TODO / to investigate
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Fix Waydroid gralloc DRM device (Intel vs NVIDIA render node race)
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/waydroid-gpu-fix.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
